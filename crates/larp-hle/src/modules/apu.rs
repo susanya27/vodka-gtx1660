@@ -278,6 +278,7 @@ fn raise_priority() {
     // never preempt audio decoding and cause crackling.
     // SAFETY: this thread's own pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    super::audio::raise_for_audio();
 }
 
 fn workers() -> &'static [Mutex<Sender<Job>>] {

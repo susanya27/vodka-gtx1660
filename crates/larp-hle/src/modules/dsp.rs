@@ -155,6 +155,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         // heavy render/thin threads never preempt audio DSP.
                         // SAFETY: this thread's own pseudo handle.
                         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        super::audio::raise_for_audio();
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }

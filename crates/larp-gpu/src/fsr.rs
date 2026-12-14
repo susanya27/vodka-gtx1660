@@ -367,6 +367,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
+            // Isolate stale upscale history without resetting frame generation.
+            static CURRENT_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *CURRENT_ONLY.get_or_init(|| std::env::var("LARP_FSR_CURRENT_ONLY").as_deref() == Ok("1"))
+                && (d.render[0] < d.upscale[0] || d.render[1] < d.upscale[1])
+            {
+                d.reset = 1;
+            }
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
@@ -375,6 +382,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
+            }
+            static INPUTS_SAID: AtomicBool = AtomicBool::new(false);
+            if !INPUTS_SAID.swap(true, Relaxed) {
+                tracing::info!(render=?d.render, upscale=?d.upscale, jitter=?d.jitter,
+                    vectors_scale=?d.vectors_scale, frame_ms=d.frame_ms,
+                    exposure=d.pre_exposure, flags=ctx_flags,
+                    title_resources=?title.resources, host_resources=?d.resources,
+                    "FSR translated input descriptors");
             }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);

@@ -406,7 +406,7 @@ fn tuning() -> &'static Tuning {
 }
 
 /// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
-fn raise_for_audio() {
+pub(super) fn raise_for_audio() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
     };
@@ -423,7 +423,7 @@ fn raise_for_audio() {
             !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
         }
     });
-    tracing::info!(critical, mmcss, "XMA decoder thread priority");
+    tracing::info!(critical, mmcss, "audio worker thread priority");
 }
 
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);

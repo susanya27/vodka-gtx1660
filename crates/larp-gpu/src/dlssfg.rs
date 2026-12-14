@@ -117,7 +117,7 @@ const FAILURES_TO_GIVE_UP: u32 = 8;
 
 /// The frames FSR generates to one of the title's: the one between two of
 /// them (`frame-interpolation.md`).
-const FSR_MOST: u32 = 1;
+const FSR_MOST: u32 = 3;
 
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,7 +476,7 @@ fn available_fsr() -> Result<u32, String> {
         return Err("AMD's FidelityFX runtime offers no frame generation on this card".to_owned());
     }
     let _ = FSR_VERSIONS.set(versions);
-    Ok(FSR_MOST)
+    Ok(if std::env::var_os("LARP_MULTI").is_some(){FSR_MOST}else{1})
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -922,6 +922,7 @@ struct OwnList {
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
+    previous: Option<ID3D12Resource>,
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
@@ -1215,7 +1216,8 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let previous=if count>1 {Some(texture(&desc,INPUT_REST)?)}else{None};
+        let made = Arc::new(Pictures { previous, kept, generated, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1374,6 +1376,7 @@ pub(crate) fn present(
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
         return false;
     }
+    if std::env::var_os("LARP_MULTI").is_some(){multi::control();}
     let target = wanted();
     // DLSS: Streamline generates, presents and paces.
     if target.0 == Generator::Dlss {
@@ -1479,7 +1482,10 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.feature.as_ref().is_some_and(|f|f.made_for!=wanted);
+    let multi=each>1;
+    if multi && let Some(old)=p.feature.take(){p.retire(Box::new(old));}
+    let mut views=None;
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -1487,7 +1493,7 @@ pub(crate) fn present(
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let ran = p.run(host, |list| {
-        if feature.is_none() {
+        if !multi && feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
@@ -1516,7 +1522,16 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
-            if let Some(feature) = &feature {
+            if let Some(prev)=&pictures.previous {
+                if !reset {
+                    for g in &pictures.generated {list.ResourceBarrier(&[transition(g,PICTURE_REST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);}
+                    match multi::record(host,list,&pictures,&inputs,prev){Ok(heap)=>views=Some(heap),Err(e)=>failure=Some(e)}
+                    for g in &pictures.generated {list.ResourceBarrier(&[transition(g,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,PICTURE_REST)]);}
+                }
+                list.ResourceBarrier(&[transition(prev,INPUT_REST,D3D12_RESOURCE_STATE_COPY_DEST),transition(&pictures.kept,INPUT_REST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyResource(prev,&pictures.kept);
+                list.ResourceBarrier(&[transition(prev,D3D12_RESOURCE_STATE_COPY_DEST,INPUT_REST),transition(&pictures.kept,D3D12_RESOURCE_STATE_COPY_SOURCE,INPUT_REST)]);
+            } else if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
                     .iter()
@@ -1571,7 +1586,14 @@ pub(crate) fn present(
         give_up(generator, format_args!("a list of ours did not run"));
         return aside(p, failed);
     }
-    if feature.is_none() || failure.is_some() {
+    if let Some(heap)=views {p.retire(Box::new(heap));}
+    if multi && reset {
+        p.anew=false;
+        p.earlier=Some(view);
+        p.show(host,Shown::Kept);
+        return true;
+    }
+    if (!multi && feature.is_none()) || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
             static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -2228,5 +2250,221 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+}
+
+mod multi {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::s;
+    const CS: &str = r#"
+#define RS "RootConstants(num32BitConstants=10,b0),DescriptorTable(SRV(t0,numDescriptors=4),UAV(u0,numDescriptors=3)),StaticSampler(s0,filter=FILTER_MIN_MAG_LINEAR_MIP_POINT,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Params:register(b0){float2 inv;float2 mvSize;float2 scale;float2 depthSize;uint count;uint reversedZ;}
+Texture2D<float4> oldFrame:register(t0);
+Texture2D<float4> cur:register(t1);
+Texture2D<float2> motion:register(t2);
+Texture2D<float> depth:register(t3);
+RWTexture2D<float4> firstOut:register(u0);
+RWTexture2D<float4> secondOut:register(u1);
+RWTexture2D<float4> thirdOut:register(u2);
+SamplerState linearClamp:register(s0);
+float2 velocity(float2 uv){
+ float2 v=motion.Load(int3(min(saturate(uv)*mvSize,mvSize-1),0))*scale;
+ return all(abs(v)<0.35)?v:0;
+}
+float zAt(float2 uv){
+ float z=depth.Load(int3(min(saturate(uv)*depthSize,depthSize-1),0));
+ return reversedZ?z:1-z;
+}
+float4 synth(float2 uv,float2 v,float z,float t){
+ float2 q=uv-v*(1-t);
+ float2 w=velocity(q);
+ float zq=zAt(q);
+ float mismatch=saturate(length((w-v)/inv)*0.18);
+ float nearWeight=saturate((zq-z)/max(z,0.00001)*12);
+ v=lerp(v,w,max(1-mismatch,nearWeight));
+ q=uv-v*(1-t);
+ float2 p=q+v;
+ float4 a=oldFrame.SampleLevel(linearClamp,p,0);
+ float4 b=cur.SampleLevel(linearClamp,q,0);
+ float delta=max(max(abs(a.r-b.r),abs(a.g-b.g)),abs(a.b-b.b));
+ float reject=max(mismatch,saturate((delta-0.09)*4));
+ float blend=lerp(t,smoothstep(0.22,0.78,t),reject);
+ if(any(p<0)||any(p>1)) blend=1;
+ if(any(q<0)||any(q>1)) blend=0;
+ return lerp(a,b,blend);
+}
+[RootSignature(RS)]
+[numthreads(8,8,1)]
+void main(uint3 tid:SV_DispatchThreadID){
+ float2 uv=(float2(tid.xy)+0.5)*inv;
+ if(any(uv>=1))return;
+ float2 v=velocity(uv);float z=zAt(uv);
+ float dt=1.0/(count+1);
+ firstOut[tid.xy]=synth(uv,v,z,dt);
+ secondOut[tid.xy]=synth(uv,v,z,2*dt);
+ if(count==3)thirdOut[tid.xy]=synth(uv,v,z,3*dt);
+}
+"#;
+    type Pipeline = (ID3D12RootSignature, ID3D12PipelineState);
+    fn make(dev: &ID3D12Device) -> windows::core::Result<Pipeline> {
+        let code = crate::host::compile(CS, s!("main"), s!("cs_5_1"))?;
+        unsafe {
+            let root: ID3D12RootSignature = dev.CreateRootSignature(0, &code)?;
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            };
+            let mut desc = desc;
+            let result = dev.CreateComputePipelineState(&desc);
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            Ok((root, result?))
+        }
+    }
+    pub(super) fn record(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        p: &Pictures,
+        i: &Inputs,
+        old: &ID3D12Resource,
+    ) -> Result<ID3D12DescriptorHeap, String> {
+        static PIPE: OnceLock<Result<Pipeline, String>> = OnceLock::new();
+        let dev = &host.device;
+        let (root, state) = PIPE
+            .get_or_init(|| make(dev).map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let (x, y, _) = p.made_for;
+        let n = p.generated.len() as u32;
+        unsafe {
+            let ty = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            let heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: ty,
+                    NumDescriptors: 7,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = dev.GetDescriptorHandleIncrementSize(ty) as usize;
+            let slot = |k: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: base + k * step,
+            };
+            let df = i.copies.depth.GetDesc().Format;
+            let vf = i.copies.vectors.GetDesc().Format;
+            let depth = crate::ambient::depth_read(df).unwrap_or(df);
+            let vectors = match vf.0 {
+                33 => DXGI_FORMAT(34),
+                15 => DXGI_FORMAT(16),
+                _ => vf,
+            };
+            for (k, r) in [old, &p.kept, &i.copies.vectors, &i.copies.depth]
+                .iter()
+                .enumerate()
+            {
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: match k {
+                        2 => vectors,
+                        3 => depth,
+                        _ => DXGI_FORMAT(p.made_for.2),
+                    },
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
+                    },
+                };
+                dev.CreateShaderResourceView(*r, Some(&view), slot(k));
+            }
+            for k in 0..3 {
+                let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT(p.made_for.2),
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                dev.CreateUnorderedAccessView(
+                    p.generated.get(k),
+                    None::<&ID3D12Resource>,
+                    Some(&view),
+                    slot(4 + k),
+                );
+            }
+            let [a, b] = i.vectors_size.map(|v| v.max(1) as f32);
+            let [u, v] = i.vectors_scale;
+            let mut words = [0u32; 10];
+            for (w, f) in words.iter_mut().zip([
+                1. / x as f32,
+                1. / y as f32,
+                a,
+                b,
+                u / a,
+                v / b,
+                i.render[0] as f32,
+                i.render[1] as f32,
+            ]) {
+                *w = f.to_bits();
+            }
+            words[8] = n;
+            words[9] = i.depth_inverted as u32;
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(root);
+            list.SetPipelineState(state);
+            list.SetComputeRoot32BitConstants(0, 10, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            list.Dispatch(x.div_ceil(8), y.div_ceil(8), 1);
+            static LOG: AtomicBool = AtomicBool::new(false);
+            if !LOG.swap(true, Relaxed) {
+                tracing::info!(?df, ?vf, ?depth, ?vectors, ?a, ?b, ?u, ?v, "MFG dispatch");
+            }
+            Ok(heap)
+        }
+    }
+    pub(super) fn control() {
+        static START: Once = Once::new();
+        START.call_once(|| {
+            if let Ok(path) = std::env::var("LARP_MFG_CONTROL") {
+                std::thread::spawn(move || {
+                    let mut last = String::new();
+                    loop {
+                        if let Ok(s) = std::fs::read_to_string(&path)
+                            && s != last
+                        {
+                            if let Ok(n @ 1..=4) = s.trim().parse::<u32>() {
+                                ask_generator(Some(2));
+                                ask(n - 1);
+                                tracing::info!(n, "MFG requested");
+                            }
+                            last = s;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                });
+            }
+        });
+        static REAL: AtomicU64 = AtomicU64::new(0);
+        static T: OnceLock<Instant> = OnceLock::new();
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let frames = REAL.fetch_add(1, Relaxed) + 1;
+        let ms = T.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        if ms >= LAST.load(Relaxed) + 2000 {
+            LAST.store(ms, Relaxed);
+            tracing::info!(
+                ms,
+                frames,
+                each = generated_each(),
+                shown = PRESENTED.load(Relaxed),
+                dropped = DROPPED.load(Relaxed),
+                generated = GENERATED[Generator::Fsr.index()].load(Relaxed),
+                "MFG sample"
+            );
+        }
     }
 }
